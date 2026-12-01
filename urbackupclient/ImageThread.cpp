@@ -47,6 +47,19 @@ namespace
 	const unsigned char ImageFlag_Persistent=1;
 	const unsigned char ImageFlag_Bitmap=2;
 
+#ifdef _WIN32
+#define IMAGE_DIAG(message) logImageDiag(pipe, image_inf, message)
+	void logImageDiag(IPipe* pipe, const ImageInformation* image, const std::string& message)
+	{
+		Server->Log("ZSTD_DIAG pipe=" + convert(reinterpret_cast<size_t>(pipe))
+			+ " tid=" + convert(Server->getThreadID()) + " t_ms=" + convert(Server->getTimeMS())
+			+ " volume=" + image->image_letter + " status_id=" + convert(image->server_status_id)
+			+ " " + message, LL_INFO);
+	}
+#else
+#define IMAGE_DIAG(message) ((void)0)
+#endif
+
 	bool buf_is_zero(unsigned char* buf, size_t buf_size)
 	{
 		for (size_t i = 0; i < buf_size; ++i)
@@ -126,9 +139,14 @@ const unsigned int c_hashsize=32;
 
 bool ImageThread::sendFullImageThread(void)
 {
+	IMAGE_DIAG("sendFullImageThread init start_pos=" + convert(image_inf->startpos)
+		+ " bitmap=" + convert(image_inf->with_bitmap));
 	IPipe::SCompressionSettings comp_params;
 	comp_params.mem = IPipe::Compression_HighMem;
-	pipe->setCompressionSettings(comp_params);
+	IMAGE_DIAG("sendFullImageThread setCompressionSettings high memory for image transfer");
+	const bool settings_ok = pipe->setCompressionSettings(comp_params);
+	IMAGE_DIAG("sendFullImageThread setCompressionSettings result=" + convert(settings_ok));
+	(void)settings_ok;
 
 	bool has_error=true;
 
@@ -287,7 +305,10 @@ bool ImageThread::sendFullImageThread(void)
 					bsize+=c_hashsize;
 					sha256_init(&shactx);
 				}
+				IMAGE_DIAG("full filesystem_info send bytes=" + convert(bsize) + " block_size=" + convert(blocksize)
+					+ " drive_size=" + convert(drivesize) + " used_blocks=" + convert(blockcnt));
 				bool b=pipe->Write(buffer, bsize, initial_send_timeout);
+				IMAGE_DIAG("full filesystem_info result=" + convert(b));
 				delete []buffer;
 				if(!b)
 				{
@@ -307,6 +328,7 @@ bool ImageThread::sendFullImageThread(void)
 				}
 			}
 			
+			IMAGE_DIAG("full block transfer starting");
 			clientSend=new ClientSend(pipe, blocksize+sizeof(int64), 2000);
 			THREADPOOL_TICKET send_ticket=Server->getThreadPool()->execute(clientSend, "full image transfer");
 
@@ -409,6 +431,7 @@ bool ImageThread::sendFullImageThread(void)
 					bufs.erase(bufs.begin(), bufs.begin()+secs.size() );
 				if(clientSend->hasError() )
 				{
+					IMAGE_DIAG("full block transfer failed during send");
 					Server->Log("Pipe broken -2", LL_ERROR);
 					run=false;
 					has_error=true;
@@ -437,6 +460,7 @@ bool ImageThread::sendFullImageThread(void)
 			Server->getThreadPool()->waitFor(send_ticket);
 			if (clientSend->hasError())
 			{
+				IMAGE_DIAG("full block transfer failed at sender exit");
 				Server->Log("Pipe broken -4", LL_ERROR);
 				run = false;
 			}
@@ -450,6 +474,7 @@ bool ImageThread::sendFullImageThread(void)
 			bool b=pipe->Write(lastbuffer, sizeof(int64), running_send_timeout);
 			if(!b)
 			{
+				IMAGE_DIAG("full transfer end marker failed");
 				Server->Log("Pipe broken -3", LL_ERROR);
 				run=false;
 				has_error=true;
@@ -483,6 +508,7 @@ bool ImageThread::sendFullImageThread(void)
 	{
 		removeShadowCopyThread(save_id);
 	}
+	IMAGE_DIAG("full image connection quit requested success=" + convert(success));
 	client->doQuitClient();
 	return success;
 }
@@ -514,9 +540,14 @@ void ImageThread::removeShadowCopyThread(int save_id)
 
 bool ImageThread::sendIncrImageThread(void)
 {
+	IMAGE_DIAG("sendIncrImageThread init start_pos=" + convert(image_inf->startpos)
+		+ " bitmap=" + convert(image_inf->with_bitmap));
 	IPipe::SCompressionSettings comp_params;
 	comp_params.mem = IPipe::Compression_HighMem;
-	pipe->setCompressionSettings(comp_params);
+	IMAGE_DIAG("sendIncrImageThread setCompressionSettings high memory for image transfer");
+	const bool settings_ok = pipe->setCompressionSettings(comp_params);
+	IMAGE_DIAG("sendIncrImageThread setCompressionSettings result=" + convert(settings_ok));
+	(void)settings_ok;
 
 	char *zeroblockbuf=NULL;
 	std::vector<IFilesystem::IFsBuffer*> blockbufs;
@@ -828,6 +859,7 @@ bool ImageThread::sendIncrImageThread(void)
 			zeroblockbuf=new char[blocksize];
 			memset(zeroblockbuf, 0, blocksize);
 
+			IMAGE_DIAG("incremental block transfer starting");
 			clientSend = new ClientSend(pipe, blocksize+sizeof(int64), 2000);
 			THREADPOOL_TICKET send_ticket=Server->getThreadPool()->execute(clientSend, "incr image transfer");
 
@@ -1173,6 +1205,7 @@ bool ImageThread::sendBitmap(IFilesystem* fs, int64 drivesize, unsigned int bloc
 	}
 
 	const unsigned char* bitmap = fs->getBitmap();
+	IMAGE_DIAG("bitmap send bytes=" + convert(bitmap_size) + " block_size=" + convert(blocksize));
 
 	sha256_ctx shactx;
 	sha256_init(&shactx);
@@ -1180,6 +1213,7 @@ bool ImageThread::sendBitmap(IFilesystem* fs, int64 drivesize, unsigned int bloc
 	unsigned int endian_blocksize = little_endian(blocksize);
 	if (!pipe->Write(reinterpret_cast<char*>(&endian_blocksize), sizeof(endian_blocksize), initial_send_timeout, false))
 	{
+		IMAGE_DIAG("bitmap failed at block size");
 		Server->Log("Pipe broken while sending bitmap blocksize", LL_ERROR);
 		return false;
 	}
@@ -1194,6 +1228,7 @@ bool ImageThread::sendBitmap(IFilesystem* fs, int64 drivesize, unsigned int bloc
 
 		if (!pipe->Write(reinterpret_cast<const char*>(bitmap), tosend, initial_send_timeout, false))
 		{
+			IMAGE_DIAG("bitmap failed with bytes_remaining=" + convert(bitmap_size));
 			Server->Log("Pipe broken while sending bitmap", LL_ERROR);
 			return false;
 		}
@@ -1207,10 +1242,12 @@ bool ImageThread::sendBitmap(IFilesystem* fs, int64 drivesize, unsigned int bloc
 
 	if (!pipe->Write(reinterpret_cast<char*>(dig), c_hashsize, initial_send_timeout))
 	{
+		IMAGE_DIAG("bitmap failed at checksum");
 		Server->Log("Pipe broken while sending bitmap checksum", LL_ERROR);
 		return false;
 	}
 
+	IMAGE_DIAG("bitmap send complete");
 	return true;
 }
 

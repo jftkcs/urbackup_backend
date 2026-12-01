@@ -107,6 +107,19 @@ private:
 	std::auto_ptr<IMutex> usage_mutex;
 	std::string usage_curr;
 	std::string usage_add;
+
+#if defined(_WIN32) && defined(CLIENT_ONLY)
+	void diagLog(const std::string& message, int level) const;
+	void diagParameter(const char* name, int value, size_t rc, int& current, bool ignored);
+	uint64 diag_generated = 0;
+	uint64 diag_submitted = 0;
+	size_t diag_last_rc = 0;
+	bool diag_stream_called = false;
+	ZSTD_EndDirective diag_last_directive = ZSTD_e_continue;
+	size_t diag_frame_prefix_remaining = 12;
+	int diag_level = -3;
+	int diag_workers = 0;
+#endif
 };
 
 #endif //NO_ZSTD_COMPRESSION

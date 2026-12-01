@@ -33,6 +33,49 @@
 
 #define VLOG(x)
 
+#if defined(_WIN32) && defined(CLIENT_ONLY)
+#include <typeinfo>
+#include <Windows.h>
+#define ZSTD_DIAG(...) __VA_ARGS__
+
+namespace
+{
+	const char* directiveName(ZSTD_EndDirective directive)
+	{
+		switch (directive)
+		{
+		case ZSTD_e_continue: return "continue";
+		case ZSTD_e_flush: return "flush";
+		case ZSTD_e_end: return "end";
+		}
+		return "unknown";
+	}
+
+	std::string zstdResult(size_t rc)
+	{
+		return " rc=" + convert(rc)
+			+ (ZSTD_isError(rc) ? std::string(" error=") + ZSTD_getErrorName(rc) : "");
+	}
+}
+
+void CompressedPipeZstd::diagLog(const std::string& message, int level) const
+{
+	Server->Log("ZSTD_DIAG pipe=" + convert(reinterpret_cast<size_t>(this))
+		+ " backend=" + convert(reinterpret_cast<size_t>(cs))
+		+ " tid=" + convert(Server->getThreadID()) + " t_ms=" + convert(Server->getTimeMS())
+		+ " " + message, level);
+}
+
+void CompressedPipeZstd::diagParameter(const char* name, int value, size_t rc, int& current, bool ignored)
+{
+	diagLog(std::string("set_parameter ") + name + "=" + convert(value) + zstdResult(rc)
+		+ " result_ignored=" + convert(ignored), ignored && ZSTD_isError(rc) ? LL_WARNING : LL_INFO);
+	if (!ZSTD_isError(rc))
+		current = value;
+}
+#else
+#define ZSTD_DIAG(...)
+#endif
 
 const size_t max_send_size=20000;
 const size_t output_incr_size=8192;
@@ -56,6 +99,13 @@ CompressedPipeZstd::CompressedPipeZstd(IPipe *cs, int compression_level)
 	input_buffer.resize(init_comp_buffer_size);
 	destroy_cs=false;
 
+	ZSTD_DIAG(diagLog(std::string("context_create header=") + ZSTD_VERSION_STRING
+		+ " runtime=" + ZSTD_versionString() + " backend_type=" + typeid(*cs).name()
+		+ " cctx=" + convert(reinterpret_cast<size_t>(def_stream))
+		+ " dctx=" + convert(reinterpret_cast<size_t>(inf_stream))
+		+ " configured_level=" + convert(compression_level) + " workers=" + convert(diag_workers)
+		+ " output_capacity=" + convert(comp_buffer_size) + " read_capacity=" + convert(input_buffer.size()), LL_INFO);)
+
 	if(inf_stream==NULL)
 	{
 		throw std::runtime_error("Error initializing compression stream");
@@ -66,6 +116,7 @@ CompressedPipeZstd::CompressedPipeZstd(IPipe *cs, int compression_level)
 	}
 
 	size_t err = ZSTD_CCtx_setParameter(def_stream, ZSTD_c_compressionLevel, -3);
+	ZSTD_DIAG(diagParameter("level", -3, err, diag_level, false);)
 
 	if (ZSTD_isError(err))
 	{
@@ -77,9 +128,19 @@ CompressedPipeZstd::CompressedPipeZstd(IPipe *cs, int compression_level)
 
 CompressedPipeZstd::~CompressedPipeZstd(void)
 {
+	ZSTD_DIAG(diagLog("context_destroy cctx=" + convert(reinterpret_cast<size_t>(def_stream))
+		+ " dctx=" + convert(reinterpret_cast<size_t>(inf_stream))
+		+ " total_generated=" + convert(diag_generated) + " total_submitted=" + convert(diag_submitted)
+		+ " destroy_backend=" + convert(destroy_cs), LL_INFO);)
 	delete[] comp_buffer;
-	ZSTD_freeDStream(inf_stream);
-	ZSTD_freeCCtx(def_stream);
+	ZSTD_DIAG(const size_t free_dctx_rc =) ZSTD_freeDStream(inf_stream);
+	ZSTD_DIAG(const size_t free_cctx_rc =) ZSTD_freeCCtx(def_stream);
+	ZSTD_DIAG(
+		if (ZSTD_isError(free_dctx_rc))
+			diagLog("warning ignored ZSTD_freeDStream result" + zstdResult(free_dctx_rc), LL_WARNING);
+		if (ZSTD_isError(free_cctx_rc))
+			diagLog("warning ignored ZSTD_freeCCtx result" + zstdResult(free_cctx_rc), LL_WARNING);
+	)
 	
 	if(destroy_cs)
 	{
@@ -274,10 +335,34 @@ bool CompressedPipeZstd::WriteInt(const char *buffer, size_t bsize, int timeoutm
 {
 	IScopedLock lock(write_mutex.get());
 
+	ZSTD_DIAG(
+		diag_stream_called = false;
+		diagLog(std::string("write_enter requested=") + directiveName(flush) + " input_size=" + convert(bsize)
+			+ " timeout_ms=" + convert(timeoutms), LL_INFO);
+		auto log_exit = [&](const char* reason, bool result, const ZSTD_inBuffer& inbuf, size_t used, bool has_next)
+		{
+			const DWORD last_error = GetLastError();
+			diagLog(std::string("write_exit reason=") + reason + " result=" + convert(result)
+				+ " requested=" + directiveName(flush) + " effective=" + directiveName(diag_last_directive)
+				+ zstdResult(diag_last_rc) + " in_pos=" + convert(inbuf.pos) + " in_size=" + convert(inbuf.size)
+				+ " remaining_after_chunk=" + convert(bsize) + " used=" + convert(used)
+				+ " has_next=" + convert(has_next)
+				+ (result ? std::string() : " win32_last_error=" + convert(static_cast<unsigned int>(last_error))), LL_INFO);
+			if (result && (inbuf.pos < inbuf.size || has_next))
+				diagLog("warning write succeeded with unconsumed input", LL_WARNING);
+			if (result && flush == ZSTD_e_end && (diag_last_directive != ZSTD_e_end || diag_last_rc != 0))
+				diagLog("warning end succeeded without ZSTD_e_end returning zero", LL_WARNING);
+			if (result && (flush == ZSTD_e_flush || diag_last_directive == ZSTD_e_flush)
+				&& (diag_last_directive != ZSTD_e_flush || diag_last_rc != 0))
+				diagLog("warning write succeeded with incomplete flush", LL_WARNING);
+			SetLastError(last_error);
+		};
+	)
 	assert(buffer != NULL || bsize == 0);
 	const char* ptr=buffer;
 	size_t cbsize=bsize;
 	int64 starttime = Server->getTimeMS();
+	ZSTD_DIAG(ZSTD_inBuffer last_input = {}; size_t last_used = 0;)
 	do
 	{
 		cbsize=(std::min)(max_send_size, bsize);
@@ -294,6 +379,7 @@ bool CompressedPipeZstd::WriteInt(const char *buffer, size_t bsize, int timeoutm
 			&& Server->getTimeMS() - last_send_time > flush_timeout)
 		{
 			curr_flush = ZSTD_e_flush;
+			ZSTD_DIAG(diagLog("timer_flush timeout_ms=" + convert(flush_timeout), LL_INFO);)
 		}
 
 		if(curr_flush)
@@ -322,13 +408,37 @@ bool CompressedPipeZstd::WriteInt(const char *buffer, size_t bsize, int timeoutm
 			VLOG(Server->Log("ZSTD_compressStream2 avail_in=" + convert(inbuf.size-inbuf.pos) + " avail_out=" + convert(outbuf.size)+" flush="+convert((int)curr_flush), LL_DEBUG));
 			rc = ZSTD_compressStream2(def_stream, &outbuf, &inbuf, curr_flush);
 
+			ZSTD_DIAG(
+				diag_stream_called = true;
+				diag_last_rc = rc;
+				diag_last_directive = curr_flush;
+				diag_generated += outbuf.pos;
+				last_input = inbuf;
+				last_used = outbuf.pos;
+				diagLog(std::string("compress requested=") + directiveName(flush)
+					+ " effective=" + directiveName(curr_flush) + " in_size=" + convert(inbuf.size)
+					+ " in_before=" + convert(prev_inbuf_pos) + " in_after=" + convert(inbuf.pos)
+					+ " out_capacity=" + convert(outbuf.size) + " out_before=0 out_after=" + convert(outbuf.pos)
+					+ " used=" + convert(outbuf.pos) + " has_next=" + convert(has_next)
+					+ " to_flush_now_before=" + convert(to_flush_now) + " total_generated=" + convert(diag_generated)
+					+ zstdResult(rc), LL_INFO);
+			)
 			if(ZSTD_isError(rc))
 			{
 				Server->Log("Error compressing stream: "+convert(rc)
 					+ " Err: " + ZSTD_getErrorName(rc), LL_ERROR);
 				has_error=true;
+				ZSTD_DIAG(log_exit("compress_error", false, inbuf, outbuf.pos, has_next);)
 				return false;
 			}
+			ZSTD_DIAG(
+				size_t prefix_size = (std::min)(outbuf.pos, diag_frame_prefix_remaining);
+				diag_frame_prefix_remaining -= prefix_size;
+				if (curr_flush == ZSTD_e_end)
+					prefix_size = (std::min)(outbuf.pos, size_t(12));
+				if (curr_flush == ZSTD_e_end && rc == 0)
+					diag_frame_prefix_remaining = 12;
+			)
 
 			if (adaptive.get()!=NULL)
 				++adaptive->zstd_input_presented;
@@ -351,6 +461,7 @@ bool CompressedPipeZstd::WriteInt(const char *buffer, size_t bsize, int timeoutm
 				if(time_elapsed>curr_timeout)
 				{
 					VLOG(Server->Log("Timeout after compression", LL_DEBUG));
+					ZSTD_DIAG(log_exit("timeout_after_compress", false, inbuf, used, has_next);)
 					return false;
 				}
 				else
@@ -365,17 +476,42 @@ bool CompressedPipeZstd::WriteInt(const char *buffer, size_t bsize, int timeoutm
 				last_send_time = Server->getTimeMS();
 
 				bool b=cs->Write(comp_buffer, used, curr_timeout, curr_flush!= ZSTD_e_continue);
+				ZSTD_DIAG(
+					const DWORD last_error = GetLastError();
+					if (b)
+						diag_submitted += used;
+					diagLog("backend_write generated=" + convert(used) + " attempted=" + convert(used)
+						+ " result=" + convert(b) + " flush=" + convert(curr_flush != ZSTD_e_continue)
+						+ " total_generated=" + convert(diag_generated) + " total_submitted=" + convert(diag_submitted)
+						+ (prefix_size == 0 ? std::string() : " compressed_prefix="
+							+ bytesToHex(reinterpret_cast<const unsigned char*>(comp_buffer), prefix_size)), LL_INFO);
+					SetLastError(last_error);
+				)
 				if(!b)
+				{
+					ZSTD_DIAG(log_exit("backend_write_failed", false, inbuf, used, has_next);)
 					return false;
+				}
 			}
 			else if(!has_next && flush)
 			{
 				ret = cs->Flush(curr_timeout);
+				ZSTD_DIAG(
+					const DWORD last_error = GetLastError();
+					diagLog("backend_flush result=" + convert(ret)
+						+ (ret ? std::string() : " win32_last_error=" + convert(static_cast<unsigned int>(last_error))), LL_INFO);
+					SetLastError(last_error);
+				)
 			}
 
 			if (adaptive.get() != NULL)
 			{
 				ZSTD_frameProgression zfp = ZSTD_getFrameProgression(def_stream);
+				ZSTD_DIAG(diagLog("progress ingested=" + convert(zfp.ingested) + " consumed=" + convert(zfp.consumed)
+					+ " produced=" + convert(zfp.produced) + " flushed=" + convert(zfp.flushed)
+					+ " job=" + convert(zfp.currentJobID) + " active_workers=" + convert(zfp.nbActiveWorkers)
+					+ " input_presented=" + convert(adaptive->zstd_input_presented)
+					+ " input_blocked=" + convert(adaptive->zstd_input_blocked), LL_INFO);)
 				int comp_mod = 0;
 
 				if (zfp.currentJobID > 1
@@ -434,15 +570,21 @@ bool CompressedPipeZstd::WriteInt(const char *buffer, size_t bsize, int timeoutm
 					{
 						--adaptive->comp_level;
 						Server->Log("Lowering compression level to " + convert(adaptive->comp_level), LL_DEBUG);
-						ZSTD_CCtx_setParameter(def_stream, ZSTD_c_compressionLevel, adaptive->comp_level);
+						ZSTD_DIAG(size_t param_rc =)
+							ZSTD_CCtx_setParameter(def_stream, ZSTD_c_compressionLevel, adaptive->comp_level);
+						ZSTD_DIAG(diagParameter("adaptive_level", adaptive->comp_level, param_rc, diag_level, true);)
 					}
 					else if (comp_mod == 1
 						&& adaptive->comp_level < ZSTD_maxCLevel())
 					{
 						++adaptive->comp_level;
 						Server->Log("Increasing compression level to "+convert(adaptive->comp_level), LL_DEBUG);
-						ZSTD_CCtx_setParameter(def_stream, ZSTD_c_compressionLevel, adaptive->comp_level);
+						ZSTD_DIAG(size_t param_rc =)
+							ZSTD_CCtx_setParameter(def_stream, ZSTD_c_compressionLevel, adaptive->comp_level);
+						ZSTD_DIAG(diagParameter("adaptive_level", adaptive->comp_level, param_rc, diag_level, true);)
 					}
+					ZSTD_DIAG(diagLog("adaptive_decision level_delta=" + convert(comp_mod)
+						+ " target_level=" + convert(adaptive->comp_level), LL_INFO);)
 				}
 
 				adaptive->last_job_id = zfp.currentJobID;
@@ -451,7 +593,10 @@ bool CompressedPipeZstd::WriteInt(const char *buffer, size_t bsize, int timeoutm
 			if (used==0
 				&& !has_next
 				&& flush)
+			{
+				ZSTD_DIAG(log_exit("zero_output_backend_flush", ret, inbuf, used, has_next);)
 				return ret;
+			}
 
 		} while(inbuf.pos<inbuf.size || outbuf.pos==outbuf.size || (curr_flush!= ZSTD_e_continue && rc!=0) );
 
@@ -459,6 +604,7 @@ bool CompressedPipeZstd::WriteInt(const char *buffer, size_t bsize, int timeoutm
 		
 	} while(bsize>0);
 
+	ZSTD_DIAG(log_exit("loop_complete", true, last_input, last_used, false);)
 	return true;
 }
 
@@ -569,6 +715,7 @@ bool CompressedPipeZstd::hasError(void)
 
 void CompressedPipeZstd::shutdown(void)
 {
+	ZSTD_DIAG(diagLog("shutdown", LL_INFO);)
 	cs->shutdown();
 }
 
@@ -660,35 +807,76 @@ bool CompressedPipeZstd::setCompressionSettings(const SCompressionSettings& para
 {
 	IScopedLock lock_wr(write_mutex.get());
 	IScopedLock lock_usage(usage_mutex.get());
+	ZSTD_DIAG(
+		diagLog("settings_enter level=" + convert(diag_level) + " workers=" + convert(diag_workers)
+			+ " output_capacity=" + convert(comp_buffer_size) + " adaptive=" + convert(adaptive.get() != NULL)
+			+ " flush_timeout_ms=" + convert(adaptive.get() == NULL ? 1000 : adaptive->flush_timeout)
+			+ " usage=" + usage_add + " requested_mem=" + convert(static_cast<int>(params.mem))
+			+ " requested_workers=" + convert(params.n_threads) + " requested_output_capacity=" + convert(params.buffer_size)
+			+ " requested_adaptive=" + convert(params.adaptive_compression)
+			+ " requested_flush_timeout_ms=" + convert(params.adaptive_comp_flush_timeout)
+			+ " send_timeout_ms=" + convert(params.send_timeout), LL_INFO);
+		diagLog("settings requesting frame end", LL_INFO);
+	)
 	usage_add.clear();
 
-	if (!WriteInt(NULL, 0, params.send_timeout, ZSTD_e_end))
+	const bool ended = WriteInt(NULL, 0, params.send_timeout, ZSTD_e_end);
+	ZSTD_DIAG(
+		const bool end_complete = diag_stream_called && diag_last_directive == ZSTD_e_end && diag_last_rc == 0;
+		diagLog("settings frame_end result=" + convert(ended) + " stream_called=" + convert(diag_stream_called)
+			+ " effective=" + directiveName(diag_last_directive) + zstdResult(diag_last_rc)
+			+ " end_complete=" + convert(end_complete), LL_INFO);
+	)
+	if (!ended)
 	{
+		ZSTD_DIAG(diagLog("settings_exit result=false reason=frame_end_failed", LL_INFO);)
 		return false;
 	}
 	int compression_level;
 	size_t err = ZSTD_CCtx_getParameter(def_stream, ZSTD_c_compressionLevel, &compression_level);
+	ZSTD_DIAG(diagLog("settings get_parameter level" + zstdResult(err)
+		+ (ZSTD_isError(err) ? std::string() : " level=" + convert(compression_level)), LL_INFO);)
 	if (ZSTD_isError(err))
 	{
 		Server->Log(std::string("Error getting compression level to set compression settings. ") + ZSTD_getErrorName(err), LL_ERROR);
+		ZSTD_DIAG(diagLog("settings_exit result=false reason=get_level_failed", LL_INFO);)
 		return false;
 	}
 
+	ZSTD_DIAG(
+		diagLog("settings reset_parameters end_complete=" + convert(end_complete)
+			+ " total_generated=" + convert(diag_generated) + " total_submitted=" + convert(diag_submitted), LL_INFO);
+		if (!end_complete)
+			diagLog("warning attempting parameter reset after incomplete frame termination", LL_WARNING);
+		if (diag_generated > diag_submitted)
+			diagLog("warning generated bytes lack successful backend submission at reset", LL_WARNING);
+	)
 	err = ZSTD_CCtx_reset(def_stream, ZSTD_reset_parameters);
+	ZSTD_DIAG(
+		diagLog("settings reset_parameters result" + zstdResult(err), LL_INFO);
+		if (!ZSTD_isError(err))
+		{
+			diag_level = 0;
+			diag_workers = 0;
+		}
+	)
 
 	if (ZSTD_isError(err))
 	{
 		Server->Log(std::string("Error resetting stream to set compression settings. ") + ZSTD_getErrorName(err), LL_ERROR);
+		ZSTD_DIAG(diagLog("settings_exit result=false reason=reset_failed", LL_INFO);)
 		return false;
 	}
 
 	err = ZSTD_CCtx_setParameter(def_stream, ZSTD_c_compressionLevel, compression_level);
+	ZSTD_DIAG(diagParameter("level", compression_level, err, diag_level, false);)
 
 	usage_add += "level=" + convert(compression_level);
 
 	if (ZSTD_isError(err))
 	{
 		Server->Log(std::string("Error setting zstd compression level after resetting to set compression settings. ") + ZSTD_getErrorName(err), LL_ERROR);
+		ZSTD_DIAG(diagLog("settings_exit result=false reason=set_level_failed", LL_INFO);)
 		return false;
 	}
 
@@ -702,6 +890,7 @@ bool CompressedPipeZstd::setCompressionSettings(const SCompressionSettings& para
 		usage_add += " highMem";
 	}
 
+	ZSTD_DIAG(const size_t old_capacity = comp_buffer_size;)
 	if (params.buffer_size > 0
 		&& params.buffer_size != std::string::npos)
 	{
@@ -715,6 +904,8 @@ bool CompressedPipeZstd::setCompressionSettings(const SCompressionSettings& para
 
 	delete[] comp_buffer;
 	comp_buffer = new char[comp_buffer_size];
+	ZSTD_DIAG(diagLog("settings resize_output old=" + convert(old_capacity)
+		+ " new=" + convert(comp_buffer_size), LL_INFO);)
 	usage_add += " compBuffer=" + PrettyPrintBytes(comp_buffer_size);
 
 	size_t n_threads = params.n_threads;
@@ -724,15 +915,18 @@ bool CompressedPipeZstd::setCompressionSettings(const SCompressionSettings& para
 		n_threads = (std::min)(zstd_max_threads , os_get_num_cpus());
 	}
 
+	ZSTD_DIAG(diagLog("settings resolved_workers=" + convert(n_threads), LL_INFO);)
 	if (n_threads > 1 )
 	{
 		usage_add += " threads=" + convert(n_threads);
 		size_t err = ZSTD_CCtx_setParameter(def_stream, ZSTD_c_nbWorkers, static_cast<int>(n_threads));
+		ZSTD_DIAG(diagParameter("workers", static_cast<int>(n_threads), err, diag_workers, false);)
 
 		if (ZSTD_isError(err))
 		{
 			Server->Log(std::string("Error setting zstd workers. ") + ZSTD_getErrorName(err), LL_ERROR);
 			setUsageString(usage_curr);
+			ZSTD_DIAG(diagLog("settings_exit result=false reason=set_workers_failed", LL_INFO);)
 			return false;
 		}
 	}
@@ -756,6 +950,8 @@ bool CompressedPipeZstd::setCompressionSettings(const SCompressionSettings& para
 	}
 
 	setUsageString(usage_curr);
+	ZSTD_DIAG(diagLog("settings_exit result=true level=" + convert(diag_level) + " workers=" + convert(diag_workers)
+		+ " output_capacity=" + convert(comp_buffer_size) + " adaptive=" + convert(adaptive.get() != NULL), LL_INFO);)
 	return true;
 }
 

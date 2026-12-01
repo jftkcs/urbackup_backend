@@ -1616,6 +1616,11 @@ void ClientConnector::CMD_FULL_IMAGE(const std::string &cmd, bool ident_ok)
 		image_inf.image_letter=(params["letter"]);
 		image_inf.orig_image_letter = image_inf.image_letter;
 		image_inf.server_status_id = watoi(params["status_id"]);
+#ifdef _WIN32
+		Server->Log("ZSTD_DIAG FULL IMAGE received pipe=" + convert(reinterpret_cast<size_t>(pipe))
+			+ " tid=" + convert(Server->getThreadID()) + " t_ms=" + convert(Server->getTimeMS())
+			+ " volume=" + image_inf.image_letter + " status_id=" + convert(image_inf.server_status_id), LL_INFO);
+#endif
 		image_inf.shadowdrive=(params["shadowdrive"]);
 		if(params.find("start")!=params.end())
 		{
