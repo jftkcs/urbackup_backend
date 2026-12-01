@@ -334,7 +334,7 @@ size_t WebSocketPipe::consume(char* buffer, size_t bsize, int write_timeoutms, s
 			++consumed;
 			--remaining_size_bytes;
 
-			payload_size |= size_byte << (consumed_size_bytes * 8);
+			payload_size |= static_cast<uint64>(size_byte) << (consumed_size_bytes * 8);
 			++consumed_size_bytes;
 
 			if (remaining_size_bytes == 0)
