@@ -31,7 +31,20 @@
 #include "InternetServicePipe2.h"
 #include "os_functions.h"
 
+// BINDIR identifies the Linux server build of this shared file.
+#if defined(LINUX) && defined(BINDIR)
+#define VLOG(x) x
+namespace
+{
+	std::string compressedPrefix(const void* data, size_t size)
+	{
+		return size == 0 ? "-" : bytesToHex(static_cast<const unsigned char*>(data),
+			(std::min)(size, size_t(16)));
+	}
+}
+#else
 #define VLOG(x)
+#endif
 
 
 const size_t max_send_size=20000;
@@ -48,6 +61,8 @@ CompressedPipeZstd::CompressedPipeZstd(IPipe *cs, int compression_level)
 	last_send_time(Server->getTimeMS()),
 	inf_stream(ZSTD_createDStream()),
 	def_stream(ZSTD_createCCtx()),
+	inf_in_last(),
+	compressed_received_bytes(0),
 	usage_mutex(Server->createMutex()),
 	compression_level(compression_level)
 {
@@ -73,6 +88,8 @@ CompressedPipeZstd::CompressedPipeZstd(IPipe *cs, int compression_level)
 	}
 
 	usage_add = "level=-3 veryLowMem";
+	VLOG(Server->Log(ReceiveLogContext() + " initialized header_version=" + convert(ZSTD_VERSION_NUMBER)
+		+ " runtime_version=" + convert(ZSTD_versionNumber()), LL_DEBUG));
 }
 
 CompressedPipeZstd::~CompressedPipeZstd(void)
@@ -87,10 +104,85 @@ CompressedPipeZstd::~CompressedPipeZstd(void)
 	}
 }
 
+std::string CompressedPipeZstd::ReceiveLogContext() const
+{
+	return "ZSTD receive time_ms=" + convert(Server->getTimeMS()) + " tid=" + convert(Server->getThreadID())
+		+ " pipe=" + convert(reinterpret_cast<size_t>(this))
+		+ " backend=" + convert(reinterpret_cast<size_t>(cs))
+		+ " dctx=" + convert(reinterpret_cast<size_t>(inf_stream))
+		+ " input_buffer_size=" + convert(input_buffer_size)
+		+ " input_buffer_extent=" + convert(input_buffer.size())
+		+ " input_buffer_capacity=" + convert(input_buffer.capacity())
+		+ " input_buffer_ptr=" + convert(reinterpret_cast<size_t>(input_buffer.data()))
+		+ " inf_in_last.pos=" + convert(inf_in_last.pos)
+		+ " inf_in_last.size=" + convert(inf_in_last.size);
+}
+
+void CompressedPipeZstd::WarnAboutPendingInput(const char* operation) const
+{
+	if (inf_in_last.pos != 0 && inf_in_last.pos < inf_in_last.size)
+	{
+		VLOG(Server->Log(ReceiveLogContext() + " " + operation
+			+ " while previous input is partially consumed", LL_WARNING));
+	}
+}
+
+size_t CompressedPipeZstd::ReadCompressed(int timeoutms)
+{
+	char* dst = input_buffer.data() + input_buffer_size;
+	const size_t requested = input_buffer.size() - input_buffer_size;
+	const size_t received = cs->Read(dst, requested, timeoutms);
+#if defined(LINUX) && defined(BINDIR)
+	compressed_received_bytes += received;
+	VLOG(Server->Log(ReceiveLogContext() + " backend Read requested=" + convert(requested)
+		+ " timeoutms=" + convert(timeoutms) + " received=" + convert(received)
+		+ " compressed_total=" + convert(compressed_received_bytes)
+		+ " first_bytes=" + compressedPrefix(dst, received), LL_DEBUG));
+	if (received != 0)
+		WarnAboutPendingInput("received additional compressed bytes");
+#endif
+	return received;
+}
+
+void CompressedPipeZstd::GrowInputBuffer()
+{
+	VLOG(Server->Log(ReceiveLogContext() + " before input buffer resize", LL_DEBUG));
+	if (input_buffer_size == init_comp_buffer_size)
+		input_buffer.resize(input_buffer.size() + output_incr_size_init);
+	else
+		input_buffer.resize(input_buffer.size() + output_incr_size);
+	VLOG(Server->Log(ReceiveLogContext() + " after input buffer resize", LL_DEBUG));
+}
+
+size_t CompressedPipeZstd::Decompress(ZSTD_outBuffer& out, bool fromLast)
+{
+#if defined(LINUX) && defined(BINDIR)
+	const size_t pos_before = inf_in_last.pos;
+#endif
+	const size_t rc = ZSTD_decompressStream(inf_stream, &out, &inf_in_last);
+#if defined(LINUX) && defined(BINDIR)
+	VLOG(Server->Log(ReceiveLogContext() + " ZSTD_decompressStream fromLast=" + convert(fromLast)
+		+ " pos_before=" + convert(pos_before) + " pos_after=" + convert(inf_in_last.pos)
+		+ " output_capacity=" + convert(out.size) + " produced=" + convert(out.pos)
+		+ " rc=" + convert(rc) + (rc == 0 ? " frame_complete" : ""), LL_DEBUG));
+	if (ZSTD_isError(rc) && inf_in_last.src == input_buffer.data()
+		&& pos_before <= inf_in_last.size && inf_in_last.size <= input_buffer.size())
+	{
+		Server->Log(ReceiveLogContext() + " decompression failure fromLast=" + convert(fromLast)
+			+ " pos_before=" + convert(pos_before) + " rc=" + convert(rc)
+			+ " input_first_bytes=" + compressedPrefix(input_buffer.data(), inf_in_last.size)
+			+ " first_bytes_at_pos_before=" + compressedPrefix(input_buffer.data() + pos_before,
+				inf_in_last.size - pos_before), LL_ERROR);
+	}
+#endif
+	return rc;
+}
+
 size_t CompressedPipeZstd::Read(char *buffer, size_t bsize, int timeoutms)
 {
 	IScopedLock lock(read_mutex.get());
-	VLOG(Server->Log("Read bsize=" + convert(bsize) + " timeoutms=" + convert(timeoutms)+" input_buffer_size="+convert(input_buffer_size), LL_DEBUG));
+	VLOG(Server->Log(ReceiveLogContext() + " Read(char*) requested=" + convert(bsize)
+		+ " timeoutms=" + convert(timeoutms), LL_DEBUG));
 
 	if(input_buffer_size>0)
 	{
@@ -101,16 +193,13 @@ size_t CompressedPipeZstd::Read(char *buffer, size_t bsize, int timeoutms)
 		}
 		else if(input_buffer_size==input_buffer.size())
 		{
-			if(input_buffer_size == init_comp_buffer_size)
-				input_buffer.resize(input_buffer.size() + output_incr_size_init);
-			else
-				input_buffer.resize(input_buffer.size()+output_incr_size);
+			GrowInputBuffer();
 		}
 	}
 
 	if(timeoutms==0)
 	{
-		size_t rc=cs->Read(input_buffer.data()+input_buffer_size, input_buffer.size()-input_buffer_size, timeoutms);
+		size_t rc=ReadCompressed(timeoutms);
 		if(rc==0)
 			return 0;
 
@@ -122,7 +211,7 @@ size_t CompressedPipeZstd::Read(char *buffer, size_t bsize, int timeoutms)
 		size_t rc;
 		do
 		{
-			rc=cs->Read(input_buffer.data()+input_buffer_size, input_buffer.size()-input_buffer_size, timeoutms);
+			rc=ReadCompressed(timeoutms);
 			if(rc==0)
 				return 0;
 			if(has_error)
@@ -147,7 +236,7 @@ size_t CompressedPipeZstd::Read(char *buffer, size_t bsize, int timeoutms)
 			break;
 		}
 
-		rc=cs->Read(input_buffer.data()+input_buffer_size, input_buffer.size()-input_buffer_size, left);
+		rc=ReadCompressed(left);
 		if(rc==0)
 			return 0;
 		if(has_error)
@@ -164,7 +253,6 @@ size_t CompressedPipeZstd::Read(char *buffer, size_t bsize, int timeoutms)
 
 size_t CompressedPipeZstd::ProcessToBuffer(char *buffer, size_t bsize, bool fromLast)
 {
-	VLOG(Server->Log("bsize=" + convert(bsize) + " fromLast=" + convert(fromLast), LL_DEBUG));
 	bool set_out=false;
 	if(fromLast)
 	{
@@ -175,15 +263,11 @@ size_t CompressedPipeZstd::ProcessToBuffer(char *buffer, size_t bsize, bool from
 		outBuffer.size = bsize;
 		outBuffer.pos = 0;
 
-		VLOG(Server->Log("ZSTD_decompressStream(1) avail_in=" + convert(inf_in_last.size - inf_in_last.pos) + " avail_out=" + convert(bsize), LL_DEBUG));
-
-		size_t rc = ZSTD_decompressStream(inf_stream, &outBuffer, &inf_in_last);
+		size_t rc = Decompress(outBuffer, fromLast);
 		
 		assert(bsize >= outBuffer.size - outBuffer.pos);
 		size_t used = outBuffer.pos;
 		uncompressed_received_bytes+=used;
-
-		VLOG(Server->Log("rc=" + convert(rc) + " used=" + convert(used) + " avail_in = " + convert(inf_in_last.size - inf_in_last.pos) + " avail_out = " + convert(outBuffer.size - outBuffer.pos), LL_DEBUG));
 
 		if(ZSTD_isError(rc))
 		{
@@ -201,6 +285,8 @@ size_t CompressedPipeZstd::ProcessToBuffer(char *buffer, size_t bsize, bool from
 		return used;
 	}
 
+	VLOG(Server->Log(ReceiveLogContext() + " before input descriptor reinitialization", LL_DEBUG));
+	VLOG(WarnAboutPendingInput("reinitializing input descriptor"));
 	inf_in_last.src = input_buffer.data();
 	inf_in_last.pos = 0;
 	inf_in_last.size = input_buffer_size;
@@ -210,11 +296,9 @@ size_t CompressedPipeZstd::ProcessToBuffer(char *buffer, size_t bsize, bool from
 	outBuffer.size = bsize;
 	outBuffer.pos = 0;
 
-	VLOG(Server->Log("ZSTD_decompressStream(2) avail_in=" + convert(input_buffer_size) + " avail_out=" + convert(bsize), LL_DEBUG));
-	size_t rc = ZSTD_decompressStream(inf_stream, &outBuffer, &inf_in_last);
+	size_t rc = Decompress(outBuffer, fromLast);
 
 	size_t used = outBuffer.pos;
-	VLOG(Server->Log("rc=" + convert(rc) + " used=" + convert(used)+" avail_in = " + convert(inf_in_last.size - inf_in_last.pos) + " avail_out = " + convert(outBuffer.size - outBuffer.pos), LL_DEBUG));
 	uncompressed_received_bytes+=used;
 
 	if (ZSTD_isError(rc))
@@ -465,6 +549,8 @@ bool CompressedPipeZstd::WriteInt(const char *buffer, size_t bsize, int timeoutm
 size_t CompressedPipeZstd::Read(std::string *ret, int timeoutms)
 {
 	IScopedLock lock(read_mutex.get());
+	VLOG(Server->Log(ReceiveLogContext() + " Read(std::string*) requested=dynamic initial_output_size="
+		+ convert(ret->size()) + " timeoutms=" + convert(timeoutms), LL_DEBUG));
 
 	if(input_buffer_size>0)
 	{
@@ -475,16 +561,13 @@ size_t CompressedPipeZstd::Read(std::string *ret, int timeoutms)
 		}
 		else if(input_buffer_size==input_buffer.size())
 		{
-			if (input_buffer_size == init_comp_buffer_size)
-				input_buffer.resize(input_buffer.size() + output_incr_size_init);
-			else
-				input_buffer.resize(input_buffer.size()+output_incr_size);
+			GrowInputBuffer();
 		}
 	}
 
 	if(timeoutms==0)
 	{
-		size_t rc=cs->Read(input_buffer.data()+input_buffer_size, input_buffer.size()-input_buffer_size, timeoutms);
+		size_t rc=ReadCompressed(timeoutms);
 		if(rc==0)
 			return 0;
 
@@ -501,7 +584,7 @@ size_t CompressedPipeZstd::Read(std::string *ret, int timeoutms)
 		size_t rc;
 		do
 		{
-			rc=cs->Read(input_buffer.data()+input_buffer_size, input_buffer.size()-input_buffer_size, timeoutms);
+			rc=ReadCompressed(timeoutms);
 			if(rc==0)
 				return 0;
 
@@ -524,7 +607,7 @@ size_t CompressedPipeZstd::Read(std::string *ret, int timeoutms)
 	{
 		int left=timeoutms-static_cast<int>(Server->getTimeMS()-starttime);
 
-		rc=cs->Read(input_buffer.data()+input_buffer_size, input_buffer.size()-input_buffer_size, left);
+		rc=ReadCompressed(left);
 		if(rc==0)
 			return 0;
 

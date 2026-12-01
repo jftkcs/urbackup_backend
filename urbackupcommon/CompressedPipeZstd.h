@@ -67,6 +67,11 @@ private:
 
 	size_t ProcessToBuffer(char *buffer, size_t bsize, bool fromLast);
 	void ProcessToString(std::string* ret, bool fromLast);
+	size_t ReadCompressed(int timeoutms);
+	void GrowInputBuffer();
+	size_t Decompress(ZSTD_outBuffer& out, bool fromLast);
+	std::string ReceiveLogContext() const;
+	void WarnAboutPendingInput(const char* operation) const;
 
 	IPipe *cs;
 	char* comp_buffer;
@@ -100,6 +105,7 @@ private:
 	ZSTD_DStream* inf_stream;
 	ZSTD_CCtx* def_stream;
 	ZSTD_inBuffer inf_in_last;
+	uint64 compressed_received_bytes;
 
 	std::auto_ptr<IMutex> read_mutex;
 	std::auto_ptr<IMutex> write_mutex;

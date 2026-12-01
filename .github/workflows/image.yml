@@ -1,7 +1,7 @@
 name: Image
 on:
   push:
-    branches: [codex/truenas-2.5]
+    branches: [codex/truenas-2.5, codex/truenas-2.5.38-zstd-debug]
     tags: ['2.5.*-zfs.*']
   workflow_dispatch:
 permissions:

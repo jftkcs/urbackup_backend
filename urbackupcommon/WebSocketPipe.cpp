@@ -244,6 +244,25 @@ bool WebSocketPipe::isReadable(int timeoutms)
 
 size_t WebSocketPipe::consume(char* buffer, size_t bsize, int write_timeoutms, size_t* consumed_out)
 {
+#if defined(LINUX) && defined(BINDIR)
+	const auto log = [this](const std::string& message)
+	{
+		Server->Log("WebSocket receive time_ms=" + convert(Server->getTimeMS())
+			+ " tid=" + convert(Server->getThreadID())
+			+ " pipe=" + convert(reinterpret_cast<size_t>(this))
+			+ " backend=" + convert(reinterpret_cast<size_t>(pipe))
+			+ " " + message, LL_DEBUG);
+	};
+	const int state_before = read_state;
+	const auto log_length = [&](size_t length_bytes, size_t consumed)
+	{
+		log("decoded_payload_length=" + convert(payload_size)
+			+ " extended_length_bytes=" + convert(length_bytes)
+			+ " masked=" + convert(has_read_mask())
+			+ " opcode=" + convert(static_cast<int>(get_opcode()))
+			+ " consumed=" + convert(consumed));
+	};
+#endif
 	size_t consumed = 0;
 	size_t out_off = 0;
 	while (bsize > consumed)
@@ -293,6 +312,9 @@ size_t WebSocketPipe::consume(char* buffer, size_t bsize, int write_timeoutms, s
 			if (tmp_payload_size < 126)
 			{
 				payload_size = tmp_payload_size;
+#if defined(LINUX) && defined(BINDIR)
+				log_length(0, consumed);
+#endif
 
 				if (has_read_mask())
 				{
@@ -339,6 +361,9 @@ size_t WebSocketPipe::consume(char* buffer, size_t bsize, int write_timeoutms, s
 
 			if (remaining_size_bytes == 0)
 			{
+#if defined(LINUX) && defined(BINDIR)
+				log_length(consumed_size_bytes, consumed);
+#endif
 				if (has_read_mask())
 				{
 					read_state = EReadState_HeaderMask;
@@ -454,6 +479,11 @@ size_t WebSocketPipe::consume(char* buffer, size_t bsize, int write_timeoutms, s
 	if (consumed_out != NULL)
 		*consumed_out = consumed;
 
+#if defined(LINUX) && defined(BINDIR)
+	log("consume input=" + convert(bsize) + " consumed=" + convert(consumed)
+		+ " returned_payload=" + convert(out_off) + " state_before=" + convert(state_before)
+		+ " state_after=" + convert(static_cast<int>(read_state)) + " has_error=" + convert(has_error));
+#endif
 	return out_off;
 }
 
