@@ -7,6 +7,7 @@
 #include "CompressedPipe2.h"
 #include <vector>
 #include <memory>
+#include <atomic>
 #define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
 
@@ -65,14 +66,14 @@ public:
 private:
 	virtual bool WriteInt(const char *buffer, size_t bsize, int timeoutms = -1, ZSTD_EndDirective flush= ZSTD_e_continue);
 
-	size_t ProcessToBuffer(char *buffer, size_t bsize, bool fromLast);
-	void ProcessToString(std::string* ret, bool fromLast);
+	bool ReadMore(int timeoutms, int64 starttime);
+	size_t ProcessToBuffer(char *buffer, size_t bsize);
+	void ProcessToString(std::string* ret);
 
 	IPipe *cs;
 	char* comp_buffer;
 	size_t comp_buffer_size;
 	std::vector<char> input_buffer;
-	size_t input_buffer_size;
 
 	int compression_level;
 	int64 uncompressed_sent_bytes;
@@ -100,6 +101,7 @@ private:
 	ZSTD_DStream* inf_stream;
 	ZSTD_CCtx* def_stream;
 	ZSTD_inBuffer inf_in_last;
+	std::atomic<bool> decode_ready;
 
 	std::auto_ptr<IMutex> read_mutex;
 	std::auto_ptr<IMutex> write_mutex;
