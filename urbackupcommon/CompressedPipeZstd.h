@@ -68,7 +68,7 @@ private:
 
 	bool ReadMore(int timeoutms, int64 starttime);
 	size_t ProcessToBuffer(char *buffer, size_t bsize);
-	void ProcessToString(std::string* ret);
+	size_t ProcessToString(std::string* ret);
 
 	IPipe *cs;
 	char* comp_buffer;

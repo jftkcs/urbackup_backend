@@ -166,20 +166,24 @@ size_t CompressedPipeZstd::ProcessToBuffer(char *buffer, size_t bsize)
 	return 0;
 }
 
-void CompressedPipeZstd::ProcessToString(std::string* ret)
+size_t CompressedPipeZstd::ProcessToString(std::string* ret)
 {
-	const size_t batch_size = output_max_size + output_incr_size;
+	const size_t initial_size = ret->size();
 	size_t data_pos = 0;
-	while (decode_ready && data_pos < batch_size)
+	while (decode_ready)
 	{
-		const size_t avail = (std::min)(output_incr_size, batch_size - data_pos);
-		ret->resize(data_pos + avail);
+		if (ret->size() - data_pos < output_incr_size)
+			ret->resize(ret->size() + output_incr_size);
+		const size_t avail = ret->size() - data_pos;
 		const size_t used = ProcessToBuffer(&(*ret)[data_pos], avail);
 		data_pos += used;
-		if (used == 0)
+		if (used == 0 || (used == avail && data_pos > output_max_size))
 			break;
+		ret->resize(data_pos);
 	}
-	ret->resize(data_pos);
+	// A refill may still produce the first bytes for this same string read.
+	ret->resize(data_pos == 0 ? initial_size : data_pos);
+	return data_pos;
 }
 
 bool CompressedPipeZstd::Write(const char *buffer, size_t bsize, int timeoutms, bool flush)
@@ -383,14 +387,16 @@ size_t CompressedPipeZstd::Read(std::string *ret, int timeoutms)
 {
 	IScopedLock lock(read_mutex.get());
 	const int64 starttime = timeoutms > 0 ? Server->getTimeMS() : 0;
-	ProcessToString(ret);
-	while (ret->empty() && ReadMore(timeoutms, starttime))
+	size_t used = ProcessToString(ret);
+	while (used == 0 && ReadMore(timeoutms, starttime))
 	{
-		ProcessToString(ret);
+		used = ProcessToString(ret);
 		if (timeoutms == 0)
 			break;
 	}
-	return ret->size();
+	if (used == 0)
+		ret->clear();
+	return used;
 }
 
 bool CompressedPipeZstd::Write(const std::string &str, int timeoutms, bool flush)

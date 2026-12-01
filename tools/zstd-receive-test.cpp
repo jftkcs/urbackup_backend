@@ -148,6 +148,18 @@ extern "C" __declspec(dllexport) void LoadActions(IServer* host)
         const std::string largeEnd = encode(ctx.get(), "", ZSTD_e_end);
         bool ok = true;
         run(ok, "single-frame control", [&] { stringRead(frame, second); });
+        run(ok, "pre-sized string returns a 60 KiB frame in one read", [&] {
+            const std::string payload(60 * 1024, 'p');
+            const std::string wire = encode(ctx.get(), payload, ZSTD_e_end);
+            for (bool splitHeader : {false, true}) {
+                ScriptedPipe pipe = splitHeader
+                    ? ScriptedPipe({wire.substr(0, 2), wire.substr(2)}) : ScriptedPipe({wire});
+                CompressedPipeZstd receiver(&pipe, 1);
+                std::string dst(64 * 1024, '?');
+                const size_t n = receiver.Read(&dst, -1);
+                require(n == payload.size() && dst == payload, "pre-sized read split or lost payload");
+            }
+        });
         run(ok, "raw, fully buffered", [&] {
             ScriptedPipe pipe({open, end + frame});
             rawBoundary(pipe, 2);
