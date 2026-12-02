@@ -2,7 +2,7 @@ name: Image
 on:
   push:
     branches: [codex/truenas-2.5]
-    tags: ['2.5.*-zfs.*']
+    tags: ['2.5.*-zfs.*', '2.5.*-zfs-fork.*']
   workflow_dispatch:
 permissions:
   contents: read
@@ -43,4 +43,7 @@ jobs:
           exit 1
       - name: Publish release tag
         if: startsWith(github.ref, 'refs/tags/')
-        run: docker buildx imagetools create -t ghcr.io/jftkcs/urbackup-server:${{ github.ref_name }} ghcr.io/jftkcs/urbackup-server@${{ steps.build.outputs.digest }}
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: docker buildx imagetools create -t "ghcr.io/jftkcs/urbackup-server:$RELEASE_TAG" "ghcr.io/jftkcs/urbackup-server@$DIGEST"
